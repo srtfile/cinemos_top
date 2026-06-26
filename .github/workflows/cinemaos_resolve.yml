@@ -1,0 +1,134 @@
+name: CinemaOS Resolver
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Player URL or TMDB id (e.g. https://cinemaos.tech/player/254 or just 254)"
+        required: false
+        default: "https://cinemaos.tech/player/254"
+      type:
+        description: "Media type"
+        required: false
+        default: "movie"
+        type: choice
+        options:
+          - movie
+          - tv
+      season:
+        description: "Season number (TV only)"
+        required: false
+        default: ""
+      episode:
+        description: "Episode number (TV only)"
+        required: false
+        default: ""
+      probe:
+        description: "Fetch discovered playlists to extract nested variants"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      browser:
+        description: "Use Playwright browser fallback if raw flow fails"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install requests cryptography
+
+      - name: Install Playwright (only when browser fallback is requested)
+        if: ${{ github.event.inputs.browser == 'true' }}
+        run: |
+          pip install playwright
+          playwright install chromium --with-deps
+
+      - name: Build resolver args
+        id: args
+        run: |
+          ARGS="--url '${{ github.event.inputs.url }}'"
+          ARGS="$ARGS --type ${{ github.event.inputs.type }}"
+
+          if [ -n "${{ github.event.inputs.season }}" ]; then
+            ARGS="$ARGS --season ${{ github.event.inputs.season }}"
+          fi
+          if [ -n "${{ github.event.inputs.episode }}" ]; then
+            ARGS="$ARGS --episode ${{ github.event.inputs.episode }}"
+          fi
+          if [ "${{ github.event.inputs.probe }}" = "true" ]; then
+            ARGS="$ARGS --probe"
+          fi
+          if [ "${{ github.event.inputs.browser }}" = "true" ]; then
+            ARGS="$ARGS --browser"
+          fi
+
+          echo "args=$ARGS" >> $GITHUB_OUTPUT
+
+      - name: Run resolver
+        run: |
+          eval python cinemaos_resolver.py ${{ steps.args.outputs.args }} \
+            | tee result.json
+          echo "Exit code: $?"
+
+      - name: Show summary
+        if: always()
+        run: |
+          echo "## Resolver Result" >> $GITHUB_STEP_SUMMARY
+          echo '```json' >> $GITHUB_STEP_SUMMARY
+
+          # Print a trimmed summary: status, ids, metadata, and top media URLs
+          python - <<'EOF' >> $GITHUB_STEP_SUMMARY
+          import json, sys
+
+          try:
+              with open("result.json") as f:
+                  data = json.load(f)
+          except Exception as e:
+              print(f"Could not parse result.json: {e}")
+              sys.exit(0)
+
+          summary = {
+              "status": data.get("status"),
+              "elapsed_ms": data.get("elapsed_ms"),
+              "ids": data.get("ids"),
+              "metadata": data.get("metadata"),
+              "media_urls": {
+                  k: v[:5] for k, v in (data.get("media_urls") or {}).items() if v
+              },
+              "errors": data.get("errors"),
+              "blocked_status": data.get("blocked_status"),
+          }
+          print(json.dumps(summary, indent=2, ensure_ascii=False))
+          EOF
+
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload full result as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resolver-result-${{ github.run_id }}
+          path: result.json
+          retention-days: 7
